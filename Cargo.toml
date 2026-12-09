@@ -1,0 +1,29 @@
+[package]
+name = "ais"
+version = "0.1.0"
+edition = "2024"
+description = "Fast stateless search and resume CLI/TUI for AI coding harness sessions"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+dirs = "6"
+memchr = "2"
+memmap2 = "0.9"
+ratatui = "0.29"
+rayon = "1"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
