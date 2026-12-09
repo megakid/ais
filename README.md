@@ -2,6 +2,26 @@
 
 Fast, stateless CLI and TUI for searching and resuming AI coding harness sessions across all checkouts and harnesses, without maintaining any transcript copy or secondary index.
 
+## Installation
+
+Requires a Rust toolchain (Rust 1.85+ / edition 2024).
+
+Install directly from GitHub:
+
+```bash
+cargo install --git https://github.com/megakid/ais
+```
+
+Or build and install from a local clone:
+
+```bash
+git clone https://github.com/megakid/ais.git
+cd ais
+cargo install --path .
+```
+
+Make sure `~/.cargo/bin` is on your `PATH`.
+
 ## Supported Harnesses
 
 - **Claude Code** (`~/.claude/projects/` or `$CLAUDE_CONFIG_DIR/projects/`)
