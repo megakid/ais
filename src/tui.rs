@@ -41,6 +41,13 @@ use crate::search::{
 const LIST_ITEM_HEIGHT: usize = 3;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabTarget {
+    All,
+    Harness(Harness),
+    Here,
+}
+
 pub enum TuiAction {
     Resume(SearchResult),
     ResumeInPlace(SearchResult),
@@ -235,6 +242,7 @@ struct App<'a> {
     preview_scroll: u16,
     list_area: Rect,
     preview_area: Rect,
+    tab_targets: Vec<(Rect, TabTarget)>,
     last_click: Option<(usize, Instant)>,
     highlight_matchers: Vec<TermMatcher>,
     scanned_sessions: usize,
@@ -282,6 +290,7 @@ impl<'a> App<'a> {
             preview_scroll: 0,
             list_area: Rect::default(),
             preview_area: Rect::default(),
+            tab_targets: Vec::new(),
             last_click: None,
             highlight_matchers: Vec::new(),
             scanned_sessions: 0,
@@ -658,6 +667,15 @@ fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent, now: Instant) -> (Option<T
             }
         }
         MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(&(_, target)) = app.tab_targets.iter().find(|(rect, _)| rect.contains(pos))
+            {
+                app.last_click = None;
+                let multi = mouse
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL);
+                return (None, apply_tab_click(app, target, multi));
+            }
+
             let inner = inner_rect(app.list_area);
             if !inner.contains(pos) {
                 app.last_click = None;
@@ -684,6 +702,40 @@ fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent, now: Instant) -> (Option<T
             (None, changed)
         }
         _ => (None, false),
+    }
+}
+
+fn apply_tab_click(app: &mut App<'_>, target: TabTarget, multi: bool) -> bool {
+    match target {
+        TabTarget::All => {
+            if app.harnesses.is_empty() {
+                return false;
+            }
+            app.harnesses.clear();
+            app.dispatch_search_now();
+            true
+        }
+        TabTarget::Harness(h) => {
+            if multi {
+                if let Some(pos) = app.harnesses.iter().position(|&x| x == h) {
+                    app.harnesses.remove(pos);
+                } else {
+                    app.harnesses.push(h);
+                }
+            } else {
+                if app.harnesses.as_slice() == [h] {
+                    return false;
+                }
+                app.harnesses = vec![h];
+            }
+            app.dispatch_search_now();
+            true
+        }
+        TabTarget::Here => {
+            app.here_mode = !app.here_mode;
+            app.dispatch_search_now();
+            true
+        }
     }
 }
 
@@ -727,7 +779,7 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, app: &mut App<'_>) {
     draw_help_bar(frame, root[2], app);
 }
 
-fn draw_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
+fn draw_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut App<'_>) {
     let status = if let Some(err) = &app.error_msg {
         format!(" error: {err} ")
     } else if app.searching {
@@ -748,6 +800,10 @@ fn draw_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
         )
     };
 
+    app.tab_targets.clear();
+    let max_x = area.x.saturating_add(area.width.saturating_sub(1));
+    let mut col = area.x.saturating_add(1);
+
     let mut title_spans = vec![
         Span::styled(
             " ais ",
@@ -758,9 +814,21 @@ fn draw_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
         ),
         Span::raw(" "),
     ];
+    col = col.saturating_add(6);
 
-    let all_active = app.harnesses.is_empty();
-    let all_style = if all_active {
+    let mut push_tab = |label: String, style: Style, target: TabTarget| {
+        let width = label.chars().count() as u16;
+        if col < max_x {
+            let clipped = width.min(max_x - col);
+            app.tab_targets
+                .push((Rect::new(col, area.y, clipped, 1), target));
+        }
+        col = col.saturating_add(width + 1);
+        title_spans.push(Span::styled(label, style));
+        title_spans.push(Span::raw(" "));
+    };
+
+    let all_style = if app.harnesses.is_empty() {
         Style::default()
             .fg(Color::Black)
             .bg(Color::White)
@@ -768,8 +836,7 @@ fn draw_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
     } else {
         Style::default().fg(Color::DarkGray)
     };
-    title_spans.push(Span::styled(" All ", all_style));
-    title_spans.push(Span::raw(" "));
+    push_tab(" All ".to_owned(), all_style, TabTarget::All);
 
     for h in Harness::ALL {
         let active = app.harnesses.contains(&h);
@@ -781,19 +848,18 @@ fn draw_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
         } else {
             Style::default().fg(Color::DarkGray)
         };
-        title_spans.push(Span::styled(format!(" {} ", h.tab_label()), style));
-        title_spans.push(Span::raw(" "));
+        push_tab(format!(" {} ", h.tab_label()), style, TabTarget::Harness(h));
     }
 
-    if app.here_mode {
-        title_spans.push(Span::styled(
-            " HERE ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
+    let here_style = if app.here_mode {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    push_tab(" Here ".to_owned(), here_style, TabTarget::Here);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1327,5 +1393,55 @@ mod tests {
         assert!(changed);
         assert_eq!(app.preview_scroll, 3);
         assert_eq!(app.selected, Some(2));
+
+        // Clicking harness tabs and Here pill updates filters and dispatches searches
+        app.tab_targets = vec![
+            (Rect::new(7, 0, 5, 1), TabTarget::All),
+            (Rect::new(13, 0, 8, 1), TabTarget::Harness(Harness::Claude)),
+            (Rect::new(22, 0, 7, 1), TabTarget::Harness(Harness::Codex)),
+            (Rect::new(40, 0, 6, 1), TabTarget::Here),
+        ];
+        let click_claude = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (_, changed) = handle_mouse(&mut app, click_claude, t0);
+        assert!(changed);
+        assert_eq!(app.harnesses, vec![Harness::Claude]);
+
+        // Shift-click adds Codex alongside Claude
+        let shift_click_codex = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 24,
+            row: 0,
+            modifiers: KeyModifiers::SHIFT,
+        };
+        let (_, changed) = handle_mouse(&mut app, shift_click_codex, t0);
+        assert!(changed);
+        assert_eq!(app.harnesses, vec![Harness::Claude, Harness::Codex]);
+
+        // Clicking All clears harness filters
+        let click_all = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 8,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (_, changed) = handle_mouse(&mut app, click_all, t0);
+        assert!(changed);
+        assert!(app.harnesses.is_empty());
+
+        // Clicking Here toggles here_mode
+        let click_here = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 42,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (_, changed) = handle_mouse(&mut app, click_here, t0);
+        assert!(changed);
+        assert!(app.here_mode);
     }
 }
