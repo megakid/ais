@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
@@ -13,7 +14,12 @@ use crate::discovery::SessionTarget;
 use crate::harness::Harness;
 
 const MAX_TITLE_CHARS: usize = 120;
-const CLAUDE_TAIL_BYTES: u64 = 24 * 1024;
+const METADATA_TAIL_BYTES: u64 = 48 * 1024;
+const PREVIEW_HEAD_BYTES: u64 = 256 * 1024;
+const PREVIEW_TAIL_BYTES: u64 = 192 * 1024;
+const PREVIEW_INITIAL_CHARS: usize = 480;
+const PREVIEW_TURN_CHARS: usize = 360;
+const PREVIEW_MAX_TURNS: usize = 6;
 const SNIPPET_BEFORE: usize = 140;
 const SNIPPET_AFTER: usize = 220;
 const SNIPPET_MAX_MATCH_LEN: usize = 256;
@@ -23,6 +29,26 @@ pub struct SessionMetadata {
     pub cwd: PathBuf,
     pub title: String,
     pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConversationTurn {
+    pub role: TurnRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionPreview {
+    pub initial_prompt: Option<String>,
+    pub recent_turns: Vec<ConversationTurn>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +65,52 @@ pub fn load_metadata(target: &SessionTarget) -> SessionMetadata {
         Harness::Codex => load_codex_metadata(target),
         Harness::Grok => load_grok_metadata(target),
         Harness::Antigravity => load_antigravity_metadata(target),
+    }
+}
+
+/// Lazily loads expanded conversation context (full initial prompt + recent user/assistant turns)
+/// for the currently highlighted session in the TUI.
+pub fn load_preview(harness: Harness, primary_path: &Path) -> SessionPreview {
+    let mut initial_prompt: Option<String> = None;
+    let mut head_turns: VecDeque<ConversationTurn> = VecDeque::with_capacity(PREVIEW_MAX_TURNS);
+
+    let scan = scan_jsonl_head(primary_path, 120, PREVIEW_HEAD_BYTES, |val| {
+        if let Some(turn) = parse_turn(harness, val) {
+            if initial_prompt.is_none() && turn.role == TurnRole::User {
+                initial_prompt = Some(truncate_chars(&turn.text, PREVIEW_INITIAL_CHARS));
+            }
+            push_recent_turn(&mut head_turns, turn);
+        }
+        ControlFlow::Continue(())
+    });
+
+    let Some((mut file, reached_eof)) = scan else {
+        return SessionPreview::default();
+    };
+
+    let mut recent_turns: Vec<ConversationTurn> = if reached_eof {
+        head_turns.into_iter().collect()
+    } else {
+        let tail_turns = read_tail_turns(&mut file, harness, PREVIEW_TAIL_BYTES, PREVIEW_MAX_TURNS);
+        if tail_turns.is_empty() {
+            head_turns.into_iter().collect()
+        } else {
+            tail_turns
+        }
+    };
+
+    // Avoid repeating the exact same text in both "Initial Prompt" and "Recent Conversation".
+    if let Some(init) = &initial_prompt
+        && let Some(first) = recent_turns.first()
+        && first.role == TurnRole::User
+        && same_text_prefix(init, &first.text)
+    {
+        recent_turns.remove(0);
+    }
+
+    SessionPreview {
+        initial_prompt,
+        recent_turns,
     }
 }
 
@@ -142,6 +214,24 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2}G", b / GB)
+    } else if b >= 10.0 * MB {
+        format!("{:.0}M", b / MB)
+    } else if b >= MB {
+        format!("{:.1}M", b / MB)
+    } else if b >= KB {
+        format!("{:.0}K", b / KB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
 pub fn shorten_path(path: &Path) -> String {
     if let Some(home) = cached_home_dir()
         && let Ok(rel) = path.strip_prefix(home)
@@ -221,15 +311,251 @@ fn scan_jsonl_head(
     Some((reader.into_inner().into_inner(), reached_eof))
 }
 
+fn read_tail_text(file: &mut File, max_bytes: u64) -> Option<String> {
+    let meta = file.metadata().ok()?;
+    let start = meta.len().saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(meta.len()) as usize);
+    file.by_ref().take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_tail_turns(
+    file: &mut File,
+    harness: Harness,
+    max_bytes: u64,
+    max_turns: usize,
+) -> Vec<ConversationTurn> {
+    let Some(text) = read_tail_text(file, max_bytes) else {
+        return Vec::new();
+    };
+    let mut turns: VecDeque<ConversationTurn> = VecDeque::with_capacity(max_turns);
+    for line in text.lines() {
+        if !line_might_be_turn(harness, line) {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(line)
+            && let Some(turn) = parse_turn(harness, &val)
+        {
+            push_recent_turn(&mut turns, turn);
+        }
+    }
+    turns.into_iter().collect()
+}
+
+fn push_recent_turn(turns: &mut VecDeque<ConversationTurn>, mut turn: ConversationTurn) {
+    turn.text = truncate_chars(&turn.text, PREVIEW_TURN_CHARS);
+    if turns
+        .back()
+        .is_some_and(|prev| prev.role == turn.role && prev.text == turn.text)
+    {
+        return;
+    }
+    if turns.len() == turns.capacity() {
+        turns.pop_front();
+    }
+    turns.push_back(turn);
+}
+
+/// Fast byte-level pre-check so tail parsing skips tool results, snapshots, and telemetry lines.
+fn line_might_be_turn(harness: Harness, line: &str) -> bool {
+    match harness {
+        Harness::Claude => line.contains("\"user\"") || line.contains("\"assistant\""),
+        Harness::Codex => {
+            line.contains("\"user_message\"")
+                || line.contains("\"agent_message\"")
+                || line.contains("\"response_item\"")
+        }
+        Harness::Grok => line.contains("\"user\"") || line.contains("\"assistant\""),
+        Harness::Antigravity => {
+            line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"")
+        }
+    }
+}
+
+fn parse_turn(harness: Harness, val: &Value) -> Option<ConversationTurn> {
+    match harness {
+        Harness::Claude => parse_claude_turn(val),
+        Harness::Codex => parse_codex_turn(val),
+        Harness::Grok => parse_grok_turn(val),
+        Harness::Antigravity => parse_antigravity_turn(val),
+    }
+}
+
+fn parse_claude_turn(val: &Value) -> Option<ConversationTurn> {
+    let kind = val.get("type").and_then(Value::as_str)?;
+    if kind == "user" && val.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let role = match kind {
+        "user" => TurnRole::User,
+        "assistant" => TurnRole::Assistant,
+        _ => return None,
+    };
+    let msg = val.get("message")?;
+    let raw = extract_joined_content_text(msg, true)?;
+    let cleaned = collapse_whitespace(raw.trim());
+    if role == TurnRole::User && !is_good_title_candidate(&cleaned) {
+        return None;
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(ConversationTurn {
+        role,
+        text: cleaned,
+    })
+}
+
+fn parse_codex_turn(val: &Value) -> Option<ConversationTurn> {
+    match val.get("type").and_then(Value::as_str)? {
+        "event_msg" => {
+            let p = val.get("payload")?;
+            let role = match p.get("type").and_then(Value::as_str)? {
+                "user_message" => TurnRole::User,
+                "agent_message" => TurnRole::Assistant,
+                _ => return None,
+            };
+            let raw = p.get("message").and_then(Value::as_str)?;
+            let cleaned = collapse_whitespace(raw.trim());
+            if cleaned.is_empty() || (role == TurnRole::User && !is_good_title_candidate(&cleaned))
+            {
+                return None;
+            }
+            Some(ConversationTurn {
+                role,
+                text: cleaned,
+            })
+        }
+        "response_item" => {
+            let p = val.get("payload")?;
+            let role = match p.get("role").and_then(Value::as_str)? {
+                "user" => TurnRole::User,
+                "assistant" => TurnRole::Assistant,
+                _ => return None,
+            };
+            let raw = extract_joined_content_text(p, false)?;
+            let cleaned = collapse_whitespace(raw.trim());
+            if cleaned.is_empty() || (role == TurnRole::User && !is_good_title_candidate(&cleaned))
+            {
+                return None;
+            }
+            Some(ConversationTurn {
+                role,
+                text: cleaned,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_grok_turn(val: &Value) -> Option<ConversationTurn> {
+    let kind = val.get("type").and_then(Value::as_str)?;
+    if kind == "user" && !val.get("synthetic_reason").is_none_or(Value::is_null) {
+        return None;
+    }
+    let role = match kind {
+        "user" => TurnRole::User,
+        "assistant" => TurnRole::Assistant,
+        _ => return None,
+    };
+    let raw = extract_joined_content_text(val, false)?;
+    let body = if role == TurnRole::User {
+        extract_tag_body(&raw, "user_query")
+    } else {
+        raw.as_str()
+    };
+    let cleaned = collapse_whitespace(body.trim());
+    if cleaned.is_empty() || (role == TurnRole::User && !is_good_title_candidate(&cleaned)) {
+        return None;
+    }
+    Some(ConversationTurn {
+        role,
+        text: cleaned,
+    })
+}
+
+fn parse_antigravity_turn(val: &Value) -> Option<ConversationTurn> {
+    match val.get("type").and_then(Value::as_str)? {
+        "USER_INPUT" => {
+            let raw = val.get("content").and_then(Value::as_str)?;
+            let cleaned = collapse_whitespace(extract_tag_body(raw, "USER_REQUEST").trim());
+            if cleaned.is_empty() || !is_good_title_candidate(&cleaned) {
+                return None;
+            }
+            Some(ConversationTurn {
+                role: TurnRole::User,
+                text: cleaned,
+            })
+        }
+        "PLANNER_RESPONSE" => {
+            let raw = val
+                .get("response")
+                .or_else(|| val.get("content"))
+                .and_then(Value::as_str)?;
+            let cleaned = collapse_whitespace(raw.trim());
+            if cleaned.is_empty() {
+                return None;
+            }
+            Some(ConversationTurn {
+                role: TurnRole::Assistant,
+                text: cleaned,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn format_turn_activity(turn: &ConversationTurn) -> String {
+    let prefix = match turn.role {
+        TurnRole::User => "you: ",
+        TurnRole::Assistant => "ai: ",
+    };
+    let body = truncate_chars(&turn.text, MAX_TITLE_CHARS.saturating_sub(prefix.len()));
+    format!("{prefix}{body}")
+}
+
+fn distinct_last_activity(title: &str, candidate: Option<String>) -> Option<String> {
+    let text = candidate?;
+    let stripped = text
+        .strip_prefix("you: ")
+        .or_else(|| text.strip_prefix("ai: "))
+        .unwrap_or(&text);
+    if same_text_prefix(title, stripped) {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn same_text_prefix(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_end_matches('…');
+    let b = b.trim().trim_end_matches('…');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let min_len = a.len().min(b.len()).min(64);
+    if min_len == 0 {
+        return false;
+    }
+    let a_prefix: String = a.chars().take(48).collect();
+    let b_prefix: String = b.chars().take(48).collect();
+    a_prefix == b_prefix
+}
+
 #[derive(Default)]
 struct ClaudeTitles {
     custom_title: Option<String>,
     summary: Option<String>,
     last_prompt: Option<String>,
+    last_turn: Option<ConversationTurn>,
 }
 
 impl ClaudeTitles {
     fn record(&mut self, val: &Value) {
+        if let Some(turn) = parse_claude_turn(val) {
+            self.last_turn = Some(turn);
+        }
         let Some(kind) = val.get("type").and_then(Value::as_str) else {
             return;
         };
@@ -254,7 +580,7 @@ fn load_claude_metadata(target: &SessionTarget) -> SessionMetadata {
     let mut first_prompt: Option<String> = None;
     let mut titles = ClaudeTitles::default();
 
-    let scan_result = scan_jsonl_head(&target.primary_path, 80, 256 * 1024, |val| {
+    let scan_result = scan_jsonl_head(&target.primary_path, 80, PREVIEW_HEAD_BYTES, |val| {
         if cwd.is_none()
             && let Some(c) = val.get("cwd").and_then(Value::as_str)
             && !c.is_empty()
@@ -268,12 +594,10 @@ fn load_claude_metadata(target: &SessionTarget) -> SessionMetadata {
             branch = Some(b.to_owned());
         }
         if first_prompt.is_none()
-            && val.get("type").and_then(Value::as_str) == Some("user")
-            && val.get("isMeta").and_then(Value::as_bool) != Some(true)
-            && let Some(msg) = val.get("message")
-            && let Some(text) = extract_content_text(msg, true)
+            && let Some(turn) = parse_claude_turn(val)
+            && turn.role == TurnRole::User
         {
-            first_prompt = title_candidate(text);
+            first_prompt = Some(truncate_chars(&turn.text, MAX_TITLE_CHARS));
         }
         titles.record(val);
 
@@ -288,41 +612,48 @@ fn load_claude_metadata(target: &SessionTarget) -> SessionMetadata {
     if let Some((mut file, reached_eof)) = scan_result
         && !reached_eof
     {
-        read_claude_tail_titles(&mut file, &mut titles);
+        read_claude_tail(&mut file, &mut titles);
     }
 
     let title = titles
         .custom_title
         .or(titles.summary)
         .or(first_prompt)
-        .or(titles.last_prompt)
+        .or_else(|| titles.last_prompt.clone())
         .unwrap_or_else(|| "(untitled Claude session)".to_owned());
+
+    let last_candidate = titles
+        .last_turn
+        .as_ref()
+        .map(format_turn_activity)
+        .or_else(|| {
+            titles
+                .last_prompt
+                .map(|p| format!("you: {}", truncate_chars(&p, MAX_TITLE_CHARS - 5)))
+        });
+    let last_activity = distinct_last_activity(&title, last_candidate);
 
     let cwd = cwd
         .or_else(|| infer_claude_cwd_from_parent(&target.primary_path))
         .unwrap_or_else(fallback_home_dir);
 
-    SessionMetadata { cwd, title, branch }
+    SessionMetadata {
+        cwd,
+        title,
+        branch,
+        last_activity,
+    }
 }
 
-fn read_claude_tail_titles(file: &mut File, titles: &mut ClaudeTitles) {
-    let Ok(meta) = file.metadata() else {
+fn read_claude_tail(file: &mut File, titles: &mut ClaudeTitles) {
+    let Some(text) = read_tail_text(file, METADATA_TAIL_BYTES) else {
         return;
     };
-    let start = meta.len().saturating_sub(CLAUDE_TAIL_BYTES);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return;
-    }
-    let mut buf = Vec::with_capacity(CLAUDE_TAIL_BYTES as usize);
-    if file.take(CLAUDE_TAIL_BYTES).read_to_end(&mut buf).is_err() {
-        return;
-    }
-    let text = String::from_utf8_lossy(&buf);
-
     for line in text.lines() {
         if !(line.contains("\"custom-title\"")
             || line.contains("\"summary\"")
-            || line.contains("\"last-prompt\""))
+            || line.contains("\"last-prompt\"")
+            || line_might_be_turn(Harness::Claude, line))
         {
             continue;
         }
@@ -364,120 +695,145 @@ fn load_codex_metadata(target: &SessionTarget) -> SessionMetadata {
     let cwd = target.cwd.clone().unwrap_or_else(fallback_home_dir);
     let branch = target.branch.clone();
     let mut title = target.title.clone();
+    let mut last_turn: Option<ConversationTurn> = None;
 
-    if title.is_none() {
-        let _ = scan_jsonl_head(&target.primary_path, 80, 512 * 1024, |val| {
-            match val.get("type").and_then(Value::as_str) {
-                Some("event_msg") => {
-                    if let Some(p) = val.get("payload")
-                        && p.get("type").and_then(Value::as_str) == Some("user_message")
-                        && let Some(msg) = p.get("message").and_then(Value::as_str)
-                        && let Some(candidate) = title_candidate(msg)
-                    {
-                        title = Some(candidate);
-                        return ControlFlow::Break(());
-                    }
-                }
-                Some("response_item") => {
-                    if let Some(p) = val.get("payload")
-                        && p.get("role").and_then(Value::as_str) == Some("user")
-                        && let Some(content) = p.get("content").and_then(Value::as_array)
-                    {
-                        for block in content {
-                            if let Some(text) = block.get("text").and_then(Value::as_str)
-                                && let Some(candidate) = title_candidate(text)
-                            {
-                                title = Some(candidate);
-                                return ControlFlow::Break(());
-                            }
-                        }
-                    }
-                }
-                _ => {}
+    let scan = scan_jsonl_head(&target.primary_path, 80, 512 * 1024, |val| {
+        if let Some(turn) = parse_codex_turn(val) {
+            if title.is_none() && turn.role == TurnRole::User {
+                title = Some(truncate_chars(&turn.text, MAX_TITLE_CHARS));
             }
-            ControlFlow::Continue(())
-        });
+            last_turn = Some(turn);
+            if title.is_some() {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+
+    if let Some((mut file, reached_eof)) = scan
+        && !reached_eof
+        && let Some(tail_turn) = read_tail_turns(&mut file, Harness::Codex, METADATA_TAIL_BYTES, 1)
+            .into_iter()
+            .last()
+    {
+        last_turn = Some(tail_turn);
     }
+
+    let title = title.unwrap_or_else(|| "(untitled Codex session)".to_owned());
+    let last_activity =
+        distinct_last_activity(&title, last_turn.as_ref().map(format_turn_activity));
 
     SessionMetadata {
         cwd,
-        title: title.unwrap_or_else(|| "(untitled Codex session)".to_owned()),
+        title,
         branch,
+        last_activity,
     }
 }
 
 fn load_grok_metadata(target: &SessionTarget) -> SessionMetadata {
     let cwd = target.cwd.clone().unwrap_or_else(fallback_home_dir);
     let mut title = target.title.clone();
+    let mut last_turn: Option<ConversationTurn> = None;
 
-    if title.is_none() {
-        let _ = scan_jsonl_head(&target.primary_path, 40, 128 * 1024, |val| {
-            if val.get("type").and_then(Value::as_str) == Some("user")
-                && val.get("synthetic_reason").is_none_or(Value::is_null)
-                && let Some(text) = extract_content_text(val, false)
-                && let Some(candidate) = title_candidate(extract_tag_body(text, "user_query"))
-            {
-                title = Some(candidate);
-                return ControlFlow::Break(());
+    let scan = if title.is_none() {
+        scan_jsonl_head(&target.primary_path, 40, 128 * 1024, |val| {
+            if let Some(turn) = parse_grok_turn(val) {
+                if title.is_none() && turn.role == TurnRole::User {
+                    title = Some(truncate_chars(&turn.text, MAX_TITLE_CHARS));
+                }
+                last_turn = Some(turn);
             }
             ControlFlow::Continue(())
-        });
+        })
+    } else {
+        File::open(&target.primary_path).ok().map(|f| (f, false))
+    };
+
+    if let Some((mut file, reached_eof)) = scan
+        && !reached_eof
+        && let Some(tail_turn) = read_tail_turns(&mut file, Harness::Grok, METADATA_TAIL_BYTES, 1)
+            .into_iter()
+            .last()
+    {
+        last_turn = Some(tail_turn);
     }
+
+    let title = title.unwrap_or_else(|| "(untitled Grok session)".to_owned());
+    let last_activity =
+        distinct_last_activity(&title, last_turn.as_ref().map(format_turn_activity));
 
     SessionMetadata {
         cwd,
-        title: title.unwrap_or_else(|| "(untitled Grok session)".to_owned()),
+        title,
         branch: None,
+        last_activity,
     }
 }
 
 fn load_antigravity_metadata(target: &SessionTarget) -> SessionMetadata {
     let cwd = target.cwd.clone().unwrap_or_else(fallback_home_dir);
     let mut title = target.title.clone();
+    let mut last_turn: Option<ConversationTurn> = None;
 
-    if title.is_none() {
-        let _ = scan_jsonl_head(&target.primary_path, 30, 128 * 1024, |val| {
-            if val.get("type").and_then(Value::as_str) == Some("USER_INPUT")
-                && let Some(content) = val.get("content").and_then(Value::as_str)
-                && let Some(candidate) = title_candidate(extract_tag_body(content, "USER_REQUEST"))
-            {
-                title = Some(candidate);
-                return ControlFlow::Break(());
+    let scan = if title.is_none() {
+        scan_jsonl_head(&target.primary_path, 30, 128 * 1024, |val| {
+            if let Some(turn) = parse_antigravity_turn(val) {
+                if title.is_none() && turn.role == TurnRole::User {
+                    title = Some(truncate_chars(&turn.text, MAX_TITLE_CHARS));
+                }
+                last_turn = Some(turn);
             }
             ControlFlow::Continue(())
-        });
+        })
+    } else {
+        File::open(&target.primary_path).ok().map(|f| (f, false))
+    };
+
+    if let Some((mut file, reached_eof)) = scan
+        && !reached_eof
+        && let Some(tail_turn) =
+            read_tail_turns(&mut file, Harness::Antigravity, METADATA_TAIL_BYTES, 1)
+                .into_iter()
+                .last()
+    {
+        last_turn = Some(tail_turn);
     }
+
+    let title = title.unwrap_or_else(|| "(untitled Antigravity session)".to_owned());
+    let last_activity =
+        distinct_last_activity(&title, last_turn.as_ref().map(format_turn_activity));
 
     SessionMetadata {
         cwd,
-        title: title.unwrap_or_else(|| "(untitled Antigravity session)".to_owned()),
+        title,
         branch: None,
+        last_activity,
     }
 }
 
-fn extract_content_text(container: &Value, require_text_type: bool) -> Option<&str> {
+fn extract_joined_content_text(container: &Value, require_text_type: bool) -> Option<String> {
     let content = container.get("content")?;
     if let Some(s) = content.as_str() {
-        return Some(s);
+        return (!s.trim().is_empty()).then(|| s.to_owned());
     }
-    for item in content.as_array()? {
+    let arr = content.as_array()?;
+    let mut joined = String::new();
+    for item in arr {
         if require_text_type && item.get("type").and_then(Value::as_str) != Some("text") {
             continue;
         }
         if let Some(text) = item.get("text").and_then(Value::as_str) {
-            return Some(text);
+            let t = text.trim();
+            if !t.is_empty() {
+                if !joined.is_empty() {
+                    joined.push(' ');
+                }
+                joined.push_str(t);
+            }
         }
     }
-    None
-}
-
-fn title_candidate(raw: &str) -> Option<String> {
-    let cleaned = collapse_whitespace(raw.trim());
-    if is_good_title_candidate(&cleaned) {
-        Some(truncate_chars(&cleaned, MAX_TITLE_CHARS))
-    } else {
-        None
-    }
+    (!joined.is_empty()).then_some(joined)
 }
 
 fn is_good_title_candidate(cleaned: &str) -> bool {
@@ -651,5 +1007,48 @@ mod tests {
         );
         let meta = load_metadata(&target);
         assert_eq!(meta.title, "(untitled Claude session)");
+    }
+
+    #[test]
+    fn loads_last_activity_and_recent_conversation_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("codex.jsonl");
+        let content = concat!(
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"c1\",\"cwd\":\"/tmp/repo\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"role\":\"user\",\"content\":[{\"text\":\"Review the pricing hot path\"}]}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"role\":\"assistant\",\"content\":[{\"text\":\"Ranked proposals for SSVI pricing: reuse tenor grids.\"}]}}\n"
+        );
+        std::fs::write(&file, content).unwrap();
+
+        let target = SessionTarget::new(
+            Harness::Codex,
+            "c1".into(),
+            file.clone(),
+            content.len() as u64,
+            SystemTime::now(),
+        );
+        let meta = load_metadata(&target);
+        assert_eq!(meta.title, "Review the pricing hot path");
+        assert_eq!(
+            meta.last_activity.as_deref(),
+            Some("ai: Ranked proposals for SSVI pricing: reuse tenor grids.")
+        );
+
+        let preview = load_preview(Harness::Codex, &file);
+        assert_eq!(
+            preview.initial_prompt.as_deref(),
+            Some("Review the pricing hot path")
+        );
+        assert_eq!(preview.recent_turns.len(), 1);
+        assert_eq!(preview.recent_turns[0].role, TurnRole::Assistant);
+        assert!(preview.recent_turns[0].text.contains("SSVI pricing"));
+    }
+
+    #[test]
+    fn formats_human_readable_byte_sizes() {
+        assert_eq!(format_bytes(512), "512B");
+        assert_eq!(format_bytes(42 * 1024), "42K");
+        assert_eq!(format_bytes(3_500_000), "3.3M");
+        assert_eq!(format_bytes(42 * 1024 * 1024), "42M");
     }
 }

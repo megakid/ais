@@ -12,7 +12,10 @@ use serde::{Serialize, Serializer};
 use crate::discovery::{SessionFile, SessionTarget};
 use crate::harness::Harness;
 use crate::matcher::{CompiledQuery, TermMatcher};
-use crate::metadata::{MatchSnippet, SessionMetadata, extract_snippet_from_file, load_metadata};
+use crate::metadata::{
+    MatchSnippet, SessionMetadata, SessionPreview, extract_snippet_from_file, load_metadata,
+    load_preview,
+};
 
 /// Files smaller than this threshold are read into a Vec instead of mmap'd to avoid
 /// per-file VM mapping overhead on small transcripts.
@@ -47,13 +50,19 @@ pub struct SearchResult {
     pub cwd: PathBuf,
     pub title: String,
     pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<String>,
     pub primary_path: PathBuf,
     #[serde(rename = "mtime_epoch_secs", serialize_with = "serialize_epoch_secs")]
     pub mtime: SystemTime,
+    pub total_bytes: u64,
+    pub subagent_count: usize,
     pub matched_in_subagent: bool,
     pub snippets: Vec<MatchSnippet>,
     #[serde(skip)]
     pub snippets_loaded: bool,
+    #[serde(skip)]
+    pub preview: Option<SessionPreview>,
     #[serde(skip)]
     pub hits: Vec<TermHit>,
 }
@@ -248,19 +257,31 @@ pub fn execute_search(
 
 fn build_result(target: &SessionTarget, meta: SessionMetadata, hits: Vec<TermHit>) -> SearchResult {
     let matched_in_subagent = hits.iter().any(|h| h.is_subagent);
+    let subagent_count = target.files.iter().filter(|f| f.is_subagent).count();
     SearchResult {
         harness: target.harness,
         session_id: target.session_id.clone(),
         cwd: meta.cwd,
         title: meta.title,
         branch: meta.branch,
+        last_activity: meta.last_activity,
         primary_path: target.primary_path.clone(),
         mtime: target.mtime,
+        total_bytes: target.total_bytes,
+        subagent_count,
         matched_in_subagent,
         snippets: Vec::new(),
         snippets_loaded: false,
+        preview: None,
         hits,
     }
+}
+
+pub fn populate_preview(result: &mut SearchResult) {
+    if result.preview.is_some() {
+        return;
+    }
+    result.preview = Some(load_preview(result.harness, &result.primary_path));
 }
 
 fn cancelled_outcome(

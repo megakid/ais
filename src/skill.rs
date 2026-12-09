@@ -52,8 +52,11 @@ Results are sorted newest-first (`mtime_epoch_secs` descending):
     "cwd": "/abs/path/to/checkout",
     "title": "Session title or first user prompt",
     "branch": "git-branch-or-null",
+    "last_activity": "you: ... or ai: ... (omitted when identical to title)",
     "primary_path": "/abs/path/to/main/transcript.jsonl",
     "mtime_epoch_secs": 1700000000,
+    "total_bytes": 1480000,
+    "subagent_count": 3,
     "matched_in_subagent": false,
     "snippets": [
       {

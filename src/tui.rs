@@ -7,14 +7,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
@@ -27,11 +30,16 @@ use crate::launch::{
 };
 use crate::matcher::{CaseMode, CompiledQuery, TermMatcher, parse_live_query};
 use crate::metadata::{
-    SessionMetadata, format_absolute_time, format_relative_time, shorten_path, truncate_chars,
+    SessionMetadata, TurnRole, format_absolute_time, format_bytes, format_relative_time,
+    shorten_path, truncate_chars,
 };
 use crate::search::{
-    CancelCheck, SearchFilter, SearchOutcome, SearchResult, execute_search, populate_snippets,
+    CancelCheck, SearchFilter, SearchOutcome, SearchResult, execute_search, populate_preview,
+    populate_snippets,
 };
+
+const LIST_ITEM_HEIGHT: usize = 3;
+const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
 pub enum TuiAction {
     Resume(SearchResult),
@@ -110,7 +118,7 @@ impl TerminalGuard {
     fn enter() -> Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
             let _ = disable_raw_mode();
             return Err(err.into());
         }
@@ -119,13 +127,17 @@ impl TerminalGuard {
             Ok(t) => t,
             Err(err) => {
                 let _ = disable_raw_mode();
-                let _ = execute!(io::stdout(), LeaveAlternateScreen);
+                let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
                 return Err(err.into());
             }
         };
         if let Err(err) = terminal.clear() {
             let _ = disable_raw_mode();
-            let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+            let _ = execute!(
+                terminal.backend_mut(),
+                DisableMouseCapture,
+                LeaveAlternateScreen
+            );
             return Err(err.into());
         }
         Ok(Self { terminal })
@@ -135,7 +147,11 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
+        let _ = execute!(
+            self.terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
         let _ = self.terminal.show_cursor();
     }
 }
@@ -216,6 +232,10 @@ struct App<'a> {
     results: Vec<SearchResult>,
     selected: Option<usize>,
     scroll_offset: usize,
+    preview_scroll: u16,
+    list_area: Rect,
+    preview_area: Rect,
+    last_click: Option<(usize, Instant)>,
     highlight_matchers: Vec<TermMatcher>,
     scanned_sessions: usize,
     scanned_bytes: u64,
@@ -259,6 +279,10 @@ impl<'a> App<'a> {
             results: Vec::new(),
             selected: None,
             scroll_offset: 0,
+            preview_scroll: 0,
+            list_area: Rect::default(),
+            preview_area: Rect::default(),
+            last_click: None,
             highlight_matchers: Vec::new(),
             scanned_sessions: 0,
             scanned_bytes: 0,
@@ -317,11 +341,13 @@ impl<'a> App<'a> {
                     self.last_elapsed = outcome.elapsed;
                     self.highlight_matchers = resp.highlight_matchers;
                     self.scroll_offset = 0;
+                    self.preview_scroll = 0;
+                    self.last_click = None;
                     if self.results.is_empty() {
                         self.selected = None;
                     } else {
                         self.selected = Some(0);
-                        self.ensure_selected_snippets();
+                        self.ensure_selected_details();
                     }
                 }
                 Err(msg) => {
@@ -336,26 +362,56 @@ impl<'a> App<'a> {
         self.selected.filter(|&i| i < self.results.len())
     }
 
-    fn ensure_selected_snippets(&mut self) {
+    fn ensure_selected_details(&mut self) {
         if let Some(idx) = self.selected_index() {
             populate_snippets(&mut self.results[idx]);
+            populate_preview(&mut self.results[idx]);
         }
+    }
+
+    fn select_index(&mut self, idx: usize) -> bool {
+        if idx >= self.results.len() {
+            return false;
+        }
+        if self.selected == Some(idx) {
+            return false;
+        }
+        self.selected = Some(idx);
+        self.preview_scroll = 0;
+        self.ensure_selected_details();
+        true
+    }
+
+    fn enter_action(&self) -> Option<TuiAction> {
+        let idx = self.selected_index()?;
+        let selected = self.results[idx].clone();
+        Some(if self.print_cmd_on_enter {
+            TuiAction::PrintCommand(selected)
+        } else {
+            TuiAction::Resume(selected)
+        })
     }
 
     fn move_selection(&mut self, delta: isize) -> bool {
         if self.results.is_empty() {
-            let changed = self.selected.take().is_some();
-            return changed;
+            return self.selected.take().is_some();
         }
         let len = self.results.len() as isize;
         let current = self.selected_index().unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, len - 1) as usize;
-        if self.selected == Some(next) {
-            return false;
-        }
-        self.selected = Some(next);
-        self.ensure_selected_snippets();
-        true
+        self.select_index(next)
+    }
+
+    fn scroll_preview(&mut self, delta: i32) -> bool {
+        let next = if delta >= 0 {
+            self.preview_scroll.saturating_add(delta as u16)
+        } else {
+            self.preview_scroll
+                .saturating_sub(delta.unsigned_abs() as u16)
+        };
+        let changed = next != self.preview_scroll;
+        self.preview_scroll = next;
+        changed
     }
 
     fn cycle_harness_filter(&mut self) {
@@ -447,6 +503,15 @@ fn event_loop(
                             dirty = true;
                         }
                     }
+                    Event::Mouse(mouse) => {
+                        let (action, changed) = handle_mouse(app, mouse, Instant::now());
+                        if let Some(action) = action {
+                            return Ok(action);
+                        }
+                        if changed {
+                            dirty = true;
+                        }
+                    }
                     Event::Resize(_, _) => {
                         dirty = true;
                     }
@@ -467,18 +532,7 @@ fn handle_key(app: &mut App<'_>, key: KeyEvent) -> (Option<TuiAction>, bool) {
     match key.code {
         KeyCode::Esc => return (Some(TuiAction::Quit), false),
         KeyCode::Char('c') if ctrl => return (Some(TuiAction::Quit), false),
-        KeyCode::Enter => {
-            if let Some(idx) = app.selected_index() {
-                let selected = app.results[idx].clone();
-                let action = if app.print_cmd_on_enter {
-                    TuiAction::PrintCommand(selected)
-                } else {
-                    TuiAction::Resume(selected)
-                };
-                return (Some(action), false);
-            }
-            return (None, false);
-        }
+        KeyCode::Enter => return (app.enter_action(), false),
         KeyCode::Char('o') if ctrl => {
             if let Some(idx) = app.selected_index() {
                 return (
@@ -497,6 +551,14 @@ fn handle_key(app: &mut App<'_>, key: KeyEvent) -> (Option<TuiAction>, bool) {
             }
             return (None, false);
         }
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            return (None, app.scroll_preview(3));
+        }
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            return (None, app.scroll_preview(-3));
+        }
+        KeyCode::Char('d') if ctrl => return (None, app.scroll_preview(5)),
+        KeyCode::Char('b') if ctrl => return (None, app.scroll_preview(-5)),
         KeyCode::Down => return (None, app.move_selection(1)),
         KeyCode::Up => return (None, app.move_selection(-1)),
         KeyCode::Char('n') | KeyCode::Char('j') if ctrl => return (None, app.move_selection(1)),
@@ -578,6 +640,62 @@ fn handle_key(app: &mut App<'_>, key: KeyEvent) -> (Option<TuiAction>, bool) {
     (None, false)
 }
 
+fn handle_mouse(app: &mut App<'_>, mouse: MouseEvent, now: Instant) -> (Option<TuiAction>, bool) {
+    let pos = Position::new(mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if app.preview_area.contains(pos) {
+                (None, app.scroll_preview(-3))
+            } else {
+                (None, app.move_selection(-1))
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if app.preview_area.contains(pos) {
+                (None, app.scroll_preview(3))
+            } else {
+                (None, app.move_selection(1))
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let inner = inner_rect(app.list_area);
+            if !inner.contains(pos) {
+                app.last_click = None;
+                return (None, false);
+            }
+            let row_in_view = (mouse.row - inner.y) as usize / LIST_ITEM_HEIGHT;
+            let idx = app.scroll_offset + row_in_view;
+            if idx >= app.results.len() {
+                app.last_click = None;
+                return (None, false);
+            }
+
+            if let Some((prev_idx, prev_at)) = app.last_click
+                && prev_idx == idx
+                && now.duration_since(prev_at) <= DOUBLE_CLICK_WINDOW
+            {
+                app.select_index(idx);
+                app.last_click = None;
+                return (app.enter_action(), false);
+            }
+
+            let changed = app.select_index(idx);
+            app.last_click = Some((idx, now));
+            (None, changed)
+        }
+        _ => (None, false),
+    }
+}
+
+fn inner_rect(area: Rect) -> Rect {
+    Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    }
+}
+
 fn draw_ui(frame: &mut ratatui::Frame<'_>, app: &mut App<'_>) {
     let area = frame.area();
     let root = Layout::default()
@@ -600,6 +718,9 @@ fn draw_ui(frame: &mut ratatui::Frame<'_>, app: &mut App<'_>) {
         })
         .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
         .split(root[1]);
+
+    app.list_area = body[0];
+    app.preview_area = body[1];
 
     draw_results_list(frame, body[0], app);
     draw_preview(frame, body[1], app);
@@ -707,7 +828,7 @@ fn draw_search_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
 
 fn draw_results_list(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut App<'_>) {
     let inner_width = area.width.saturating_sub(4) as usize;
-    let visible_rows = (area.height.saturating_sub(2) as usize / 2).max(1);
+    let visible_rows = (area.height.saturating_sub(2) as usize / LIST_ITEM_HEIGHT).max(1);
     let (start, end) = compute_viewport(
         app.results.len(),
         app.selected_index(),
@@ -721,13 +842,9 @@ fn draw_results_list(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut App<'
         .map(|res| {
             let rel = format_relative_time(res.mtime);
             let short_cwd = shorten_path(&res.cwd);
-            let sub_tag = if res.matched_in_subagent {
-                " [sub]"
-            } else {
-                ""
-            };
+            let size_tag = format_bytes(res.total_bytes);
 
-            let header = Line::from(vec![
+            let mut header_spans = vec![
                 Span::styled(
                     format!(" {} ", res.harness.badge()),
                     Style::default()
@@ -739,8 +856,28 @@ fn draw_results_list(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut App<'
                 Span::styled(format!("{rel:>7}"), Style::default().fg(Color::DarkGray)),
                 Span::raw(" "),
                 Span::styled(short_cwd, Style::default().fg(Color::Blue)),
-                Span::styled(sub_tag, Style::default().fg(Color::Yellow)),
-            ]);
+            ];
+            if let Some(branch) = &res.branch {
+                header_spans.push(Span::raw(" "));
+                header_spans.push(Span::styled(
+                    format!("({})", truncate_chars(branch, 24)),
+                    Style::default().fg(Color::Green),
+                ));
+            }
+            header_spans.push(Span::raw(" "));
+            header_spans.push(Span::styled(size_tag, Style::default().fg(Color::DarkGray)));
+            if res.matched_in_subagent {
+                header_spans.push(Span::styled(
+                    " [sub match]",
+                    Style::default().fg(Color::Yellow),
+                ));
+            } else if res.subagent_count > 0 {
+                header_spans.push(Span::styled(
+                    format!(" +{}sub", res.subagent_count),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            let header = Line::from(header_spans);
 
             let title_preview = truncate_chars(&res.title, inner_width.saturating_sub(2));
             let title_line = Line::from(vec![
@@ -748,7 +885,21 @@ fn draw_results_list(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut App<'
                 Span::styled(title_preview, Style::default().fg(Color::White)),
             ]);
 
-            ListItem::new(vec![header, title_line])
+            let context_line = if let Some(activity) = &res.last_activity {
+                let text = truncate_chars(activity, inner_width.saturating_sub(4));
+                Line::from(vec![
+                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(text, Style::default().fg(Color::Gray)),
+                ])
+            } else {
+                let short_id = truncate_chars(&res.session_id, 16);
+                Line::from(vec![
+                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(short_id, Style::default().fg(Color::DarkGray)),
+                ])
+            };
+
+            ListItem::new(vec![header, title_line, context_line])
         })
         .collect();
 
@@ -778,10 +929,15 @@ fn draw_results_list(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut App<'
 }
 
 fn draw_preview(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
+    let preview_title = if app.preview_scroll > 0 {
+        format!(" Preview (line +{}) ", app.preview_scroll)
+    } else {
+        " Preview ".to_owned()
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(" Preview ");
+        .title(preview_title);
 
     let Some(idx) = app.selected_index() else {
         let msg = if app.searching {
@@ -799,7 +955,7 @@ fn draw_preview(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
     let res = &app.results[idx];
     let mut lines: Vec<Line<'_>> = Vec::new();
 
-    lines.push(Line::from(vec![
+    let mut top_meta = vec![
         Span::styled("Harness:  ", Style::default().fg(Color::DarkGray)),
         Span::styled(
             res.harness.name(),
@@ -810,7 +966,17 @@ fn draw_preview(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
         Span::raw("   "),
         Span::styled("Updated: ", Style::default().fg(Color::DarkGray)),
         Span::raw(format_absolute_time(res.mtime)),
-    ]));
+        Span::raw("   "),
+        Span::styled("Size: ", Style::default().fg(Color::DarkGray)),
+        Span::raw(format_bytes(res.total_bytes)),
+    ];
+    if res.subagent_count > 0 {
+        top_meta.push(Span::styled(
+            format!(" (+{} sub)", res.subagent_count),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    lines.push(Line::from(top_meta));
 
     lines.push(Line::from(vec![
         Span::styled("Checkout: ", Style::default().fg(Color::DarkGray)),
@@ -840,23 +1006,13 @@ fn draw_preview(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
         Span::styled(cmd_preview, Style::default().fg(Color::Cyan)),
     ]));
 
-    lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "Title",
-        Style::default()
-            .fg(Color::Yellow)
-            .add_modifier(Modifier::BOLD),
-    )));
-    lines.push(Line::from(Span::raw(res.title.as_str())));
+    let section_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
 
     if !res.snippets.is_empty() {
         lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
-            "Matches",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )));
+        lines.push(Line::from(Span::styled("Matches", section_style)));
 
         for snip in &res.snippets {
             let source_tag = if snip.is_subagent {
@@ -878,9 +1034,51 @@ fn draw_preview(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
         }
     }
 
+    lines.push(Line::raw(""));
+    if let Some(preview) = &res.preview {
+        if let Some(initial) = &preview.initial_prompt {
+            lines.push(Line::from(Span::styled("Initial Prompt", section_style)));
+            lines.push(highlight_line(initial, &app.highlight_matchers));
+        } else {
+            lines.push(Line::from(Span::styled("Title", section_style)));
+            lines.push(highlight_line(&res.title, &app.highlight_matchers));
+        }
+
+        if !preview.recent_turns.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "Recent Conversation",
+                section_style,
+            )));
+            for turn in &preview.recent_turns {
+                let (label, label_style) = match turn.role {
+                    TurnRole::User => (
+                        "You:",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    TurnRole::Assistant => (
+                        "Assistant:",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                };
+                lines.push(Line::from(Span::styled(label, label_style)));
+                lines.push(highlight_line(&turn.text, &app.highlight_matchers));
+                lines.push(Line::raw(""));
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled("Title", section_style)));
+        lines.push(highlight_line(&res.title, &app.highlight_matchers));
+    }
+
     let preview = Paragraph::new(lines)
         .block(block)
-        .wrap(Wrap { trim: false });
+        .wrap(Wrap { trim: false })
+        .scroll((app.preview_scroll, 0));
     frame.render_widget(preview, area);
 }
 
@@ -906,6 +1104,7 @@ fn draw_help_bar(frame: &mut ratatui::Frame<'_>, area: Rect, app: &App<'_>) {
     pairs.extend([
         ("Tab", "harness"),
         ("^H", "here"),
+        ("^D/^B", "scroll"),
         ("^Y", "print cmd"),
         ("^U", "clear"),
         ("Esc", "quit"),
@@ -1049,5 +1248,84 @@ mod tests {
 
         drop(app);
         assert!(latest_gen.load(Ordering::Relaxed) > g2);
+    }
+
+    #[test]
+    fn mouse_click_selects_double_click_launches_and_wheel_scrolls_panes() {
+        let cfg = Config {
+            shell: None,
+            herdr: HerdrMode::Auto,
+            commands: Default::default(),
+        };
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let (req_tx, _req_rx) = mpsc::channel();
+        let (_resp_tx, resp_rx) = mpsc::channel();
+        let initial = TuiInitialState {
+            query: String::new(),
+            harnesses: vec![],
+            cli_cwd_substrings: vec![],
+            here_mode: false,
+            current_dir: PathBuf::from("/tmp"),
+            case_mode: CaseMode::Smart,
+            use_regex: false,
+            print_cmd_on_enter: false,
+            herdr_mode: HerdrMode::Auto,
+            herdr_env: HerdrEnv {
+                terminal_id: None,
+                in_herdr_app: false,
+            },
+        };
+        let mut app = App::new(&cfg, initial, latest_gen, req_tx, resp_rx);
+        app.list_area = Rect::new(0, 3, 60, 12); // inner y = 4..14
+        app.preview_area = Rect::new(60, 3, 50, 12);
+        app.results = (0..4)
+            .map(|i| SearchResult {
+                harness: Harness::Claude,
+                session_id: format!("s{i}"),
+                cwd: PathBuf::from("/tmp"),
+                title: format!("title {i}"),
+                branch: None,
+                last_activity: None,
+                primary_path: PathBuf::from("/nonexistent"),
+                mtime: std::time::UNIX_EPOCH,
+                total_bytes: 100,
+                subagent_count: 0,
+                matched_in_subagent: false,
+                snippets: Vec::new(),
+                snippets_loaded: true,
+                preview: Some(Default::default()),
+                hits: Vec::new(),
+            })
+            .collect();
+        app.selected = Some(0);
+        app.scroll_offset = 1; // row 0 in viewport is index 1, row 1 is index 2
+
+        let t0 = Instant::now();
+        let click_row_1 = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: 7, // inner y=4 -> offset 3 -> row_in_view 1 -> index 2
+            modifiers: KeyModifiers::NONE,
+        };
+        let (action, changed) = handle_mouse(&mut app, click_row_1, t0);
+        assert!(action.is_none());
+        assert!(changed);
+        assert_eq!(app.selected, Some(2));
+
+        // Second click within double-click window launches index 2
+        let (action, _) = handle_mouse(&mut app, click_row_1, t0 + Duration::from_millis(150));
+        assert!(matches!(action, Some(TuiAction::Resume(ref r)) if r.session_id == "s2"));
+
+        // Wheel over preview pane scrolls preview rather than list selection
+        let wheel_preview = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 70,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (_, changed) = handle_mouse(&mut app, wheel_preview, t0 + Duration::from_secs(1));
+        assert!(changed);
+        assert_eq!(app.preview_scroll, 3);
+        assert_eq!(app.selected, Some(2));
     }
 }

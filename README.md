@@ -61,9 +61,10 @@ ais --in-place polymarket       # always replace the current terminal process
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` or `Ctrl-P` / `Ctrl-N` | Select session |
+| `↑` / `↓`, `Ctrl-P` / `Ctrl-N`, or mouse click / wheel | Select session |
 | `PageUp` / `PageDown` | Jump 10 sessions |
-| `Enter` | Resume selected session (opens a new tab in the same Herdr space when inside Herdr, else replaces current terminal) |
+| `Shift-↑` / `Shift-↓`, `Ctrl-B` / `Ctrl-D`, or wheel over preview | Scroll preview pane |
+| `Enter` or double-click | Resume selected session (opens a new tab in the same Herdr space when inside Herdr, else replaces current terminal) |
 | `Ctrl-O` | Resume in-place in the current terminal (even when inside Herdr) |
 | `Tab` | Cycle harness filter (`All → Claude → Codex → Grok → Agy`) |
 | `Ctrl-H` | Toggle current directory (`--here`) filter |
