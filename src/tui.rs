@@ -38,7 +38,7 @@ use crate::search::{
     populate_snippets,
 };
 
-const LIST_ITEM_HEIGHT: usize = 3;
+const LIST_ITEM_HEIGHT: usize = 2;
 const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -951,21 +951,7 @@ fn draw_results_list(frame: &mut ratatui::Frame<'_>, area: Rect, app: &mut App<'
                 Span::styled(title_preview, Style::default().fg(Color::White)),
             ]);
 
-            let context_line = if let Some(activity) = &res.last_activity {
-                let text = truncate_chars(activity, inner_width.saturating_sub(4));
-                Line::from(vec![
-                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(text, Style::default().fg(Color::Gray)),
-                ])
-            } else {
-                let short_id = truncate_chars(&res.session_id, 16);
-                Line::from(vec![
-                    Span::styled("  ↳ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(short_id, Style::default().fg(Color::DarkGray)),
-                ])
-            };
-
-            ListItem::new(vec![header, title_line, context_line])
+            ListItem::new(vec![header, title_line])
         })
         .collect();
 
@@ -1370,7 +1356,7 @@ mod tests {
         let click_row_1 = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 10,
-            row: 7, // inner y=4 -> offset 3 -> row_in_view 1 -> index 2
+            row: 6, // inner y=4 -> offset 2 -> row_in_view 1 -> index 2
             modifiers: KeyModifiers::NONE,
         };
         let (action, changed) = handle_mouse(&mut app, click_row_1, t0);
