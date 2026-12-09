@@ -49,6 +49,7 @@ ais -c my-app 503
 ais --no-tui polymarket clickhouse
 ais --json -n 5 polymarket
 ais --no-tui --print-cmd polymarket
+ais --skill                     # print an agent-readable usage manual and exit
 
 # Control Herdr launch behaviour
 ais --herdr tab polymarket      # open in a new tab in the current Herdr space

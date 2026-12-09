@@ -13,6 +13,7 @@ use ais::launch::{HerdrEnv, format_shell_oneliner, resume_session};
 use ais::matcher::{CaseMode, CompiledQuery, format_query_terms};
 use ais::metadata::{format_relative_time, shorten_path};
 use ais::search::{SearchFilter, execute_search, populate_snippets};
+use ais::skill::SKILL_DOC;
 use ais::tui::{TuiAction, TuiInitialState, run_tui};
 
 #[derive(Debug, Parser)]
@@ -89,10 +90,19 @@ struct Cli {
     /// Overwrite existing config file when used with --init-config.
     #[arg(long = "force")]
     force: bool,
+
+    /// Print an agent-readable usage guide (skill manual) to stdout and exit.
+    #[arg(long = "skill")]
+    skill: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if cli.skill {
+        print!("{SKILL_DOC}");
+        return Ok(());
+    }
 
     if cli.init_config {
         return init_config(cli.config.as_deref(), cli.force);

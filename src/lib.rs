@@ -5,4 +5,5 @@ pub mod launch;
 pub mod matcher;
 pub mod metadata;
 pub mod search;
+pub mod skill;
 pub mod tui;
